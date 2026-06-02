@@ -1,0 +1,12 @@
+demarage : 
+
+cd "C:\Program Files\mosquitto"
+dir
+mosquitto.exe -c mosquitto.conf.txt -v
+
+cd "C:\Users\HP\Desktop\tft_code - Copie\sys_pointage\pointage_esp32_corrige"
+npm install mqtt mysql2
+node server.js
+
+
+changer l'ip dans esp32 et projet courant et le wifi 

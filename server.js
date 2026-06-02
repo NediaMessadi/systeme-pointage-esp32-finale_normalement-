@@ -1,6 +1,7 @@
+// Gestion de la communication MQTT
 const mqtt = require('mqtt');
 const mysql = require('mysql2');
-
+// Normalise les différentes valeurs possibles d'un bouton
 function normalizeButton(value) {
   if (!value) return null;
   const v = String(value).trim().toLowerCase().replace(/\s+/g, '');
@@ -9,14 +10,14 @@ function normalizeButton(value) {
   if (v === 'btn2' || v === '2' || v === 'button2') return 'btn2';
   return null;
 }
-
+// Nettoie et standardise l'UID RFID reçu
 function normalizeUid(value) {
   if (!value) return '';
   return String(value)
     .toUpperCase()
     .replace(/[^A-F0-9]/g, '');
 }
-
+// Convertit une heure texte en objet exploitable
 function parseAssignedTime(startTime) {
   if (!startTime) return null;
   const str = String(startTime).trim();
@@ -27,7 +28,7 @@ function parseAssignedTime(startTime) {
   const s = parts.length > 2 && !Number.isNaN(parts[2]) ? parts[2] : 0;
   return { h, m, s, asText: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` };
 }
-
+// Détermine si l'utilisateur est à l'heure ou en retard
 function computeStatus(assigned) {
   if (!assigned) return 'ok';
   const now = new Date();
@@ -36,17 +37,17 @@ function computeStatus(assigned) {
   return now > limit ? 'late' : 'ok';
 }
 
-// 🔗 Connexion MQTT
+// Connexion MQTT
 const client = mqtt.connect('mqtt://localhost');
 
-// 🔗 Connexion MySQL
+// Connexion MySQL
 const db = mysql.createConnection({
   host: 'localhost',
   user: 'root',
   password: '',
   database: 'cm2e'
 });
-
+// Exécuté lors de la connexion au broker MQTT
 client.on('connect', () => {
   console.log("MQTT connecté");
   client.publish('pointage/decision',      '', { retain: true });
@@ -57,13 +58,14 @@ client.on('connect', () => {
   client.subscribe('pointage/sync');
 });
 
-// ✅ publishProjectTasks — sans finish_result
+// Publie les tâches du projet vers l'ESP32
 function publishProjectAndTasks(projectId) {
   db.query(
-    `SELECT label, completed
-FROM tasks
-WHERE project_id = ?
-ORDER BY sort_order ASC`,
+    // Récupère les tâches du projet
+    `SELECT label, completed  
+    FROM tasks
+    WHERE project_id = ?
+    ORDER BY sort_order ASC`,
     [projectId],
     (errTasks, taskRows) => {
       if (!errTasks) {
@@ -71,22 +73,20 @@ ORDER BY sort_order ASC`,
         taskRows.forEach((task, index) => {
           if (index < 4) states[index] = task.completed ? 1 : 0;
         });
+        // Convertit les tâches au format MQTT
         const payload = states.join('|');
         client.publish('pointage/tasks', payload, { retain: true });
         console.log('[MQTT] tâches republiees:', payload);
-        // ✅ fin — pas de finish_result ici
       }
     }
   );
 }
-
+// Traite les messages reçus depuis MQTT
 client.on('message', (topic, message) => {
+  // Synchronisation des données projet demandée par l'ESP32
   if (topic === 'pointage/sync') {
-
   const userId = message.toString().trim();
-
   console.log('[SYNC MQTT]', userId);
-
   db.query(
     `SELECT id, code, start_date, due_date,
      UNIX_TIMESTAMP(due_date) as due_ts,
@@ -100,16 +100,12 @@ client.on('message', (topic, message) => {
      created_at ASC LIMIT 1`,
     [userId],
     (err, rows) => {
-
       if (!err && rows.length > 0) {
-
         const p = rows[0];
-
         const deadline = p.due_ts * 1000;
-
         const estimatedSeconds =
           Math.abs(p.due_ts - p.start_ts);
-
+// Publie les informations du projet
         client.publish(
           'pointage/project',
           `${p.code}|${estimatedSeconds}|${deadline}|${p.status}`,
@@ -117,23 +113,21 @@ client.on('message', (topic, message) => {
         );
 
         publishProjectAndTasks(p.id);
-
         console.log('[SYNC MQTT] Projet republié');
       }
     }
   );
-
   return;
 }
+// Traitement d'un scan RFID reçu depuis l'ESP32
   const raw = message.toString().trim();
   const parts = raw.split('|');
-
+  // Extraction des données envoyées par l'ESP32
   const uid    = normalizeUid(parts[0]);
   const button = normalizeButton(parts[1]);
   const scanId = parts[2] ? parts[2].trim() : '0';
-
   console.log(`[SCAN] uid=${uid} button=${button}`);
-
+// Vérifie la validité des données reçues
   if (!uid || !button) {
     console.log('[SCAN] Payload invalide');
     client.publish(
@@ -143,37 +137,37 @@ client.on('message', (topic, message) => {
 );
     return;
   }
-
   db.query(
+    // Recherche l'utilisateur correspondant au badge RFID
     `SELECT id, prenom, nom, button_assigned
      FROM users
      WHERE UPPER(REPLACE(REPLACE(REPLACE(badge_uid, ' ', ''), ':', ''), '-', '')) = ?
-       AND active = 1`,
-    [uid],
-    (err, results) => {
+     AND active = 1`,
+     [uid],
+     (err, results) => {
+      // Refuse le pointage si le badge n'existe pas
       if (err || results.length === 0) {
         console.log('[DB] Badge inconnu:', uid);
         client.publish(
-  'pointage/decision',
-  `${uid}|Inconnu|no|${scanId}`,
-  { retain: false }
-);
+            'pointage/decision',
+            `${uid}|Inconnu|no|${scanId}`,
+            { retain: false }
+       );
         return;
       }
-
       const user = results[0];
       const name = `${user.prenom} ${user.nom}`;
-
       const assignedButton = normalizeButton(user.button_assigned);
+      // Vérifie que l'utilisateur utilise le bon classeur
       if (!assignedButton || assignedButton !== button) {
         console.log(`[SCAN] Mauvais bouton: attendu=${assignedButton} reçu=${button}`);
-client.publish(
-  'pointage/decision',
-  `${uid}|${name}|no|${scanId}`,
-  { retain: false }
+              client.publish(
+              'pointage/decision',
+              `${uid}|${name}|no|${scanId}`,
+              { retain: false }
 );        return;
       }
-
+// Recherche le dernier pointage de la journée
       db.query(
         `SELECT id, arrivee, depart, status, assigned_time
          FROM pointages
@@ -190,20 +184,20 @@ client.publish(
           const lastRow = rows.length > 0 ? rows[0] : null;
           const hasOpenSession = !!lastRow && !lastRow.depart;
           const alreadyClosedToday = !!lastRow && !!lastRow.depart;
-
+// Utilisateur déjà pointé aujourd'hui
           if (alreadyClosedToday) {
             console.log(`[DB] Déjà pointé aujourd'hui — ${name}`);
             db.query(
-              // Par :
-`SELECT id, code, start_date, due_date,
-UNIX_TIMESTAMP(due_date) as due_ts,
-UNIX_TIMESTAMP(start_date) as start_ts,
-status
-FROM projects
-WHERE user_id = ?
-AND status IN ('progress','pending')
-AND due_date IS NOT NULL
-ORDER BY CASE WHEN status='progress' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
+              
+               `SELECT id, code, start_date, due_date,
+               UNIX_TIMESTAMP(due_date) as due_ts,
+               UNIX_TIMESTAMP(start_date) as start_ts,
+               status
+               FROM projects
+               WHERE user_id = ?
+               AND status IN ('progress','pending')
+               AND due_date IS NOT NULL
+              ORDER BY CASE WHEN status='progress' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
               [user.id],  
               (errProj, projRows) => {
                 if (!errProj && projRows.length > 0) {
@@ -213,39 +207,38 @@ ORDER BY CASE WHEN status='progress' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
                   client.publish('pointage/project', `${p.code}|${estimatedSeconds}|${deadline}|${p.status}`, { retain: true });
                   publishProjectAndTasks(p.id);
                 }else {
-    // ← AJOUTE
-    client.publish('pointage/project', 'Aucun projet|0|0|none', { retain: true });
-  }
-                const statusToSend = lastRow.status || 'ok';
 
-               client.publish(
-                  'pointage/decision',
-                  `${uid}|${name}|${statusToSend}|${scanId}`,
-                  { retain: false }
+     client.publish('pointage/project', 'Aucun projet|0|0|none', { retain: true });}
+                const statusToSend = lastRow.status || 'ok';
+                client.publish(
+                'pointage/decision',
+                `${uid}|${name}|${statusToSend}|${scanId}`,
+                { retain: false }
 );
               }
             );
             return;
           }
-
+// Enregistre l'heure d'arrivée
           if (hasOpenSession && !lastRow.arrivee) {
             const assigned = parseAssignedTime(lastRow.assigned_time);
             const status = computeStatus(assigned);
             db.query(
+              // Mise à jour du pointage
               `UPDATE pointages
-               SET arrivee = NOW(), status = ?, badge_uid = ?,
-                   rfid_scan = 1, created_at = COALESCE(created_at, NOW())
-               WHERE id = ?`,
+              SET arrivee = NOW(), status = ?, badge_uid = ?,
+              rfid_scan = 1, created_at = COALESCE(created_at, NOW())
+              WHERE id = ?`,
               [status, uid, lastRow.id],
               (errUpdStart) => {
                 if (errUpdStart) {
                   console.error('[DB] UPDATE arrivée erreur:', errUpdStart);
                   client.publish(
-  'pointage/decision',
-  `${uid}|${name}|no|${scanId}`,
-  { retain: false }
-);
-                  return;
+                  'pointage/decision',
+                  `${uid}|${name}|no|${scanId}`,
+                  { retain: false }
+               );
+                 return;
                 }
                 console.log(`[DB] Arrivée enregistrée — ${name} (${status})`);
                 client.publish('pointage/decision', `${uid}|${name}|${status}|${scanId}`, { retain: false });
@@ -266,10 +259,10 @@ ORDER BY CASE WHEN status='progress' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
                 if (errUpdEnd) {
                   console.error('[DB] UPDATE départ erreur:', errUpdEnd);
                   client.publish(
-  'pointage/decision',
-  `${uid}|${name}|no|${scanId}`,
-  { retain: false }
-);
+                 'pointage/decision',
+                 `${uid}|${name}|no|${scanId}`,
+                 { retain: false }
+                );
                   return;
                 }
                 const statusToSend = lastRow.status || 'ok';
@@ -279,7 +272,6 @@ ORDER BY CASE WHEN status='progress' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
             );
             return;
           }
-
           db.query(
             `SELECT start_time FROM working_time_assignments
              WHERE user_id = ? AND work_date = CURDATE() LIMIT 1`,
@@ -287,22 +279,24 @@ ORDER BY CASE WHEN status='progress' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
             (errSched, schedule) => {
               const assigned = (!errSched && schedule.length > 0)
                 ? parseAssignedTime(schedule[0].start_time) : null;
+                // Calcule automatiquement le statut (ok ou late)
               const status = computeStatus(assigned);
               const assignedTimeForDb = assigned ? assigned.asText : null;
 
               db.query(
+                // Création d'un nouveau pointage
                 `INSERT INTO pointages
-                   (user_id, date, arrivee, status, badge_uid, rfid_scan, created_at, assigned_time)
+                (user_id, date, arrivee, status, badge_uid, rfid_scan, created_at, assigned_time)
                  VALUES (?, CURDATE(), NOW(), ?, ?, 1, NOW(), ?)`,
                 [user.id, status, uid, assignedTimeForDb],
                 (errIns) => {
                   if (errIns) {
                     console.error('[DB] INSERT erreur:', errIns);
                     client.publish(
-  'pointage/decision',
-  `${uid}|${name}|no|${scanId}`,
-  { retain: false }
-);
+                   'pointage/decision',
+                   `${uid}|${name}|no|${scanId}`,
+                   { retain: false }
+                    );
                     return;
                   }
                   console.log(`[DB] Arrivée insérée — ${name} (${status})`);
@@ -320,29 +314,21 @@ ORDER BY CASE WHEN status='progress' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
    created_at ASC LIMIT 1`,
   [user.id],
   (e, pr) => {
-
     if (!e && pr.length > 0) {
-
       const p = pr[0];
-
+      // Calcul du temps estimé et de la date limite du projet
       const deadline = p.due_ts * 1000;
-
       const estimatedSeconds =
         Math.abs(p.due_ts - p.start_ts);
-
       client.publish(
         'pointage/project',
         `${p.code}|${estimatedSeconds}|${deadline}|${p.status}`,
         { retain: true }
       );
-
+// Publication de l'état des tâches du projet
       publishProjectAndTasks(p.id);
-
       console.log(
-        '[MQTT] Projet envoyé:',
-        p.code,
-        p.status
-      );
+        '[MQTT] Projet envoyé:', p.code, p.status);
 
     } else {
 
@@ -366,12 +352,12 @@ ORDER BY CASE WHEN status='progress' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`,
   );
 });
 
-// ❗ erreurs MQTT
+// erreurs MQTT
 client.on('error', (err) => {
   console.log("Erreur MQTT:", err);
 });
 
-// ❗ connexion MySQL
+// connexion MySQL
 db.connect((err) => {
   if (err) {
     console.log("Erreur connexion MySQL:", err);
@@ -379,28 +365,29 @@ db.connect((err) => {
     console.log("MySQL connecté");
   }
 });
-
+// Création du serveur HTTP
 const http = require('http');
-
 const httpServer = http.createServer((req, res) => {
 
-  // ✅ finish_result — seul endroit où on publie finish_result
+// Réception du résultat de fin de projet
   if (req.method === 'POST' && req.url === '/finish_result') {
+    // Lecture du corps de la requête HTTP
     let body = '';
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
     body = body.trim();
-
-     const parts = body.split('|');
-
+// Extraction du résultat et de l'identifiant utilisateur
+    const parts = body.split('|');
     const result = parts[0];
     const userId = parts[1];
 
     console.log('[HTTP] finish_result reçu:', result, userId);
-
+// Publication du résultat vers l'ESP32
       client.publish('pointage/finish_result', result, { retain: true });
       client.publish('pointage/tasks', '0|0|0|0', { retain: true });
-      db.query(`
+      db.query(
+        // Remise à zéro des tâches dans la base de données
+      `
       UPDATE tasks
       SET completed = 0,
       completed_at = NULL
@@ -411,9 +398,12 @@ db.query(`
     SET checklist_done = 0
     WHERE status IN ('progress','pending')
 `);
+// Suppression du projet actuellement affiché
       client.publish('pointage/project', '', { retain: true });
       res.writeHead(200);
+      // Réponse HTTP envoyée au client
       res.end('ok');
+      // Recherche du projet suivant
       setTimeout(() => {
         db.query(
           `SELECT id, code, start_date, due_date,
@@ -446,13 +436,13 @@ console.log(
 );
               console.log('[HTTP] Projet suivant publié:', p.code, p.status);
             } else {
-      // ← AJOUTE
+// Aucun projet disponible pour l'utilisateur
       client.publish('pointage/project', 'Aucun projet|0|0|none', { retain: true });
     }
           }
         );
       }, 500);
-
+// Suppression automatique du message finish_result retained
       setTimeout(() => {
         client.publish('pointage/finish_result', '', { retain: true });
         console.log('[HTTP] finish_result retained effacé');
@@ -460,17 +450,18 @@ console.log(
     });
     return;
   }
-
+// Mise à jour de l'état des tâches du projet
   if (req.method === 'POST' && req.url === '/tasks') {
     let body = '';
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
+      // Réception de l'état des tâches depuis l'application web
       body = body.trim();
       console.log('[HTTP] tasks reçu:', body);
       client.publish('pointage/tasks', body, { retain: true });
-      // ✅ envoyer prochain projet
+      // envoyer prochain projet
       const userId = req.headers['x-user-id'];
-
+// Recherche du prochain projet en attente
 db.query(
   `SELECT code
    FROM projects
@@ -480,19 +471,15 @@ db.query(
    LIMIT 1`,
   [userId],
   (eNext, nextRows) => {
-
     if (!eNext && nextRows.length > 0) {
-
       const nextCode = nextRows[0].code;
-
+// Publication du prochain projet disponible
       client.publish(
         'pointage/next_project',
         nextCode,
         { retain: false }
       );
-
       console.log('[MQTT] projet suivant:', nextCode);
-
     } else {
 
       client.publish(
@@ -500,32 +487,28 @@ db.query(
         '',
         { retain: false }
       );
-
       console.log('[MQTT] aucun projet suivant');
     }
   }
 );
 
       res.writeHead(200);
+      // Confirmation HTTP
       res.end('ok');
     });
     return;
   }
-
+// Synchronisation manuelle des données projet
   if (req.method === 'POST' && req.url === '/sync') {
-
   let body = '';
-
   req.on('data', chunk => {
     body += chunk;
   });
 
   req.on('end', () => {
-
+// Récupération de l'identifiant utilisateur
     const userId = body.trim();
-
     console.log('[SYNC] userId reçu:', userId);
-
     db.query(
       `SELECT id, code, start_date, due_date,
        UNIX_TIMESTAMP(due_date) as due_ts,
@@ -540,9 +523,8 @@ db.query(
       (err, rows) => {
 
         if (!err && rows.length > 0) {
-
           const p = rows[0];
-
+// Calcul du temps estimé et de la date limite
           const deadline = p.due_ts * 1000;
           const estimatedSeconds =
             Math.abs(p.due_ts - p.start_ts);
@@ -552,13 +534,12 @@ db.query(
             `${p.code}|${estimatedSeconds}|${deadline}|${p.status}`,
             { retain: true }
           );
-
+// Publication des tâches du projet
           publishProjectAndTasks(p.id);
-
           console.log('[SYNC] Projet publié:', p.code, p.status);
 
         } else {
-
+// Gestion du cas où aucun projet n'est affecté à l'utilisateur
           client.publish(
             'pointage/project',
             'Aucun projet|0|0|none',
@@ -576,11 +557,11 @@ db.query(
 
   return;
 }
-
+// Gestion des routes non reconnues
   res.writeHead(404);
   res.end();
 });
-
+// Démarrage du serveur HTTP sur le port 3001
 httpServer.listen(3001, '0.0.0.0', () => {
   console.log('[HTTP] Serveur tasks sur port 3001');
 });
